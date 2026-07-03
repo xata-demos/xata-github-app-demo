@@ -78,6 +78,9 @@ describe("knowledge-base branch report", () => {
         (row) => row.articleCount === 0 && !row.read && !row.update,
       ),
     ).toBe(true);
+    expect(
+      userAccess.some((row) => row.articleCount > 0 && row.read && !row.update),
+    ).toBe(true);
 
     for (const row of userAccess) {
       if (!row.read) {
