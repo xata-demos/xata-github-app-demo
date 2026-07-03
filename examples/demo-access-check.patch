@@ -1,19 +1,13 @@
 diff --git a/tests/kb-report.test.ts b/tests/kb-report.test.ts
 --- a/tests/kb-report.test.ts
 +++ b/tests/kb-report.test.ts
-@@ -71,4 +71,15 @@ describe("knowledge-base branch report", () => {
-       ).toBe(true);
-     }
-   });
-+
-+  it("counts visible articles for allowed and denied access", async () => {
-+    const userAccess = await listUserSectionAccess();
-+
-+    expect(userAccess.some((row) => row.articleCount > 0 && row.read)).toBe(true);
+@@ -78,6 +78,9 @@ describe("knowledge-base branch report", () => {
+         (row) => row.articleCount === 0 && !row.read && !row.update,
+       ),
+     ).toBe(true);
 +    expect(
-+      userAccess.some(
-+        (row) => row.articleCount === 0 && !row.read && !row.update,
-+      ),
++      userAccess.some((row) => row.articleCount > 0 && row.read && !row.update),
 +    ).toBe(true);
-+  });
- });
+ 
+     for (const row of userAccess) {
+       if (!row.read) {

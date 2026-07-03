@@ -42,11 +42,40 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Check required Xata secrets
+        id: secrets
+        run: |
+          missing=()
+          [ -n "${XATA_API_KEY:-}" ] || missing+=("XATA_API_KEY")
+          [ -n "${XATA_ORG_ID:-}" ] || missing+=("XATA_ORG_ID")
+          [ -n "${XATA_PROJECT_ID:-}" ] || missing+=("XATA_PROJECT_ID")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            missing_csv="$(printf "%s, " "${missing[@]}")"
+            missing_csv="${missing_csv%, }"
+            missing_ticks="$(printf "\`%s\`, " "${missing[@]}")"
+            missing_ticks="${missing_ticks%, }"
+            {
+              echo "ready=false"
+              printf "missing=%s\n" "$missing_csv"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "## Xata PR branch access check skipped"
+              echo ""
+              printf "Missing required repository secrets: %s.\n" "$missing_ticks"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v5
+        if: steps.secrets.outputs.ready == 'true'
         with:
           ref: ${{ github.head_ref || github.event.inputs.branch || github.ref_name }}
 
       - name: Compute database branch name
+        if: steps.secrets.outputs.ready == 'true'
         id: name
         env:
           PR_HEAD_REF: ${{ github.head_ref }}
@@ -64,11 +93,13 @@ jobs:
           echo "Database branch: $branch"
 
       - name: Wait for Xata GitHub App branch creation
+        if: steps.secrets.outputs.ready == 'true'
         run: |
           echo "Waiting 5 seconds so the Xata GitHub App can create the PR database branch first..."
           sleep 5
 
       - name: Use the Xata PR database branch
+        if: steps.secrets.outputs.ready == 'true'
         id: create
         timeout-minutes: 5
         run: |
@@ -88,10 +119,12 @@ jobs:
           echo "Branch $name ready in ${duration_ms}ms (already existed: $reused)"
 
       - name: Apply PR migrations
+        if: steps.secrets.outputs.ready == 'true'
         timeout-minutes: 5
         run: scripts/migrate.sh
 
       - name: Measure branch data
+        if: steps.secrets.outputs.ready == 'true'
         id: inherited
         timeout-minutes: 5
         run: |
@@ -122,11 +155,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-node@v5
+        if: steps.secrets.outputs.ready == 'true'
         with:
           node-version: 22
           cache: npm
 
       - name: KB access matrix suite (Drizzle + vitest)
+        if: steps.secrets.outputs.ready == 'true'
         id: js-tests
         timeout-minutes: 8
         run: |
@@ -135,7 +170,7 @@ jobs:
 
       - name: Build access report
         id: access-report
-        if: always()
+        if: always() && steps.secrets.outputs.ready == 'true'
         timeout-minutes: 5
         run: |
           if [ -z "${DATABASE_URL:-}" ]; then
@@ -158,7 +193,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment on the pull request
-        if: always() && github.event_name == 'pull_request'
+        if: always() && steps.secrets.outputs.ready == 'true' && github.event_name == 'pull_request'
         uses: actions/github-script@v8
         env:
           DB_BRANCH: ${{ steps.name.outputs.branch }}
@@ -229,9 +264,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Check required Xata secrets
+        id: secrets
+        run: |
+          missing=()
+          [ -n "${XATA_API_KEY:-}" ] || missing+=("XATA_API_KEY")
+          [ -n "${XATA_ORG_ID:-}" ] || missing+=("XATA_ORG_ID")
+          [ -n "${XATA_PROJECT_ID:-}" ] || missing+=("XATA_PROJECT_ID")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            missing_csv="$(printf "%s, " "${missing[@]}")"
+            missing_csv="${missing_csv%, }"
+            missing_ticks="$(printf "\`%s\`, " "${missing[@]}")"
+            missing_ticks="${missing_ticks%, }"
+            {
+              echo "ready=false"
+              printf "missing=%s\n" "$missing_csv"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "## Xata branch cleanup skipped"
+              echo ""
+              printf "Missing required repository secrets: %s.\n" "$missing_ticks"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v5
+        if: steps.secrets.outputs.ready == 'true'
 
       - name: Delete the Xata branch
+        if: steps.secrets.outputs.ready == 'true'
         timeout-minutes: 5
         env:
           HEAD_REF: ${{ github.head_ref }}
