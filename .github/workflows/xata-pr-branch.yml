@@ -1,0 +1,238 @@
+# The heart of the demo.
+#
+# On every pull request, or when manually dispatched for a branch, this workflow:
+#   1. uses the Xata database branch named after the git branch
+#      (an instant copy-on-write clone of main, schema plus data),
+#   2. applies only migrations the PR adds,
+#   3. runs the KB access suite against the inherited branch data,
+#   4. posts a sticky PR comment with the result and access matrix for PR runs,
+# and when the PR is closed or merged it deletes the database branch.
+#
+# Required repository secrets: XATA_API_KEY, XATA_ORG_ID, XATA_PROJECT_ID.
+
+name: Xata PR branch
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Git/Xata branch to test. Leave blank to use the selected Actions branch."
+        required: false
+        type: string
+
+concurrency:
+  group: xata-branch-${{ github.head_ref || github.event.inputs.branch || github.ref_name || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  XATA_API_KEY: ${{ secrets.XATA_API_KEY }}
+  XATA_ORG_ID: ${{ secrets.XATA_ORG_ID }}
+  XATA_PROJECT_ID: ${{ secrets.XATA_PROJECT_ID }}
+
+jobs:
+  branch-and-test:
+    name: Xata PR branch access check
+    if: github.event_name == 'workflow_dispatch' || github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.head_ref || github.event.inputs.branch || github.ref_name }}
+
+      - name: Compute database branch name
+        id: name
+        env:
+          PR_HEAD_REF: ${{ github.head_ref }}
+          DISPATCH_BRANCH: ${{ github.event.inputs.branch }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          # The Xata branch carries the git branch's name verbatim, matching
+          # the Xata GitHub App's convention so both refer to the same branch.
+          branch="${PR_HEAD_REF:-${DISPATCH_BRANCH:-$REF_NAME}}"
+          if [ -z "$branch" ]; then
+            echo "Could not determine a branch name for this run." >&2
+            exit 1
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "Database branch: $branch"
+
+      - name: Wait for Xata GitHub App branch creation
+        run: |
+          echo "Waiting 5 seconds so the Xata GitHub App can create the PR database branch first..."
+          sleep 5
+
+      - name: Use the Xata PR database branch
+        id: create
+        timeout-minutes: 5
+        run: |
+          name="${{ steps.name.outputs.branch }}"
+          if scripts/xata-branch.sh exists "$name"; then
+            reused=true
+          else
+            reused=false
+          fi
+          start_ms=$(date +%s%3N)
+          conn="$(scripts/xata-branch.sh create "$name")"
+          duration_ms=$(( $(date +%s%3N) - start_ms ))
+          echo "::add-mask::$conn"
+          echo "DATABASE_URL=$conn" >> "$GITHUB_ENV"
+          echo "reused=$reused" >> "$GITHUB_OUTPUT"
+          echo "duration_ms=$duration_ms" >> "$GITHUB_OUTPUT"
+          echo "Branch $name ready in ${duration_ms}ms (already existed: $reused)"
+
+      - name: Apply PR migrations
+        timeout-minutes: 5
+        run: scripts/migrate.sh
+
+      - name: Measure branch data
+        id: inherited
+        timeout-minutes: 5
+        run: |
+          stats="$(psql "$DATABASE_URL" -tA -F'|' -c "
+            select pg_size_pretty(pg_database_size(current_database())),
+                   (select count(*) from users),
+                   (select count(*) from kb_articles),
+                   (select count(*) from path_permissions);")"
+          IFS='|' read -r size users articles path_rules <<< "$stats"
+          {
+            echo "size=$size"
+            echo "users=$users"
+            echo "articles=$articles"
+            echo "path_rules=$path_rules"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Xata branch \`${{ steps.name.outputs.branch }}\`"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Ready in | ${{ steps.create.outputs.duration_ms }} ms |"
+            echo "| Database size | $size |"
+            echo "| Users | $users |"
+            echo "| KB articles | $articles |"
+            echo "| Path access rules | $path_rules |"
+            echo ""
+            echo "This data was inherited from \`main\`; the workflow did not reseed the PR branch."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: KB access matrix suite (Drizzle + vitest)
+        id: js-tests
+        timeout-minutes: 8
+        run: |
+          npm ci
+          npm test
+
+      - name: Build access report
+        id: access-report
+        if: always()
+        timeout-minutes: 5
+        run: |
+          if [ -z "${DATABASE_URL:-}" ]; then
+            report="_No access report was produced because the database branch URL was not available._"
+          elif report="$(scripts/access-report.sh)"; then
+            :
+          else
+            report="_No access report was produced because the branch query failed._"
+          fi
+          {
+            echo "markdown<<EOF"
+            printf "%s\n" "$report"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo ""
+            echo "## Effective access on this branch"
+            echo ""
+            printf "%s\n" "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on the pull request
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v8
+        env:
+          DB_BRANCH: ${{ steps.name.outputs.branch }}
+          BRANCH_OUTCOME: ${{ steps.create.outcome }}
+          BRANCH_REUSED: ${{ steps.create.outputs.reused }}
+          BRANCH_MS: ${{ steps.create.outputs.duration_ms }}
+          DB_SIZE: ${{ steps.inherited.outputs.size }}
+          DB_USERS: ${{ steps.inherited.outputs.users }}
+          DB_ARTICLES: ${{ steps.inherited.outputs.articles }}
+          DB_PATH_RULES: ${{ steps.inherited.outputs.path_rules }}
+          JS_OUTCOME: ${{ steps.js-tests.outcome }}
+          ACCESS_REPORT: ${{ steps.access-report.outputs.markdown }}
+        with:
+          script: |
+            const icon = (o) => o === 'success' ? '✅' : o === 'skipped' ? '⏭️' : '❌';
+            const n = (v) => v ? Number(v).toLocaleString('en-US') : '?';
+            const {
+              DB_BRANCH, BRANCH_OUTCOME, BRANCH_REUSED, BRANCH_MS,
+              DB_SIZE, DB_USERS, DB_ARTICLES, DB_PATH_RULES,
+              JS_OUTCOME, ACCESS_REPORT,
+            } = process.env;
+            const marker = '<!-- xata-branch-bot -->';
+            const created = BRANCH_REUSED === 'true'
+              ? `It already existed when this workflow started. The Xata GitHub App creates the matching database branch when the PR opens, and updated PRs reuse that same copy-on-write branch.`
+              : `Resolved in **${n(BRANCH_MS)} ms**. If the GitHub App had not finished creating it yet, this workflow used the same branch name and created the same copy-on-write branch from \`main\`.`;
+            const body = [
+              marker,
+              `## 🗄️ Xata database branch: \`${DB_BRANCH}\``,
+              '',
+              `Same name as the git branch. ${created}`,
+              '',
+              'The workflow did **not** reseed this database. It tested the data inherited from `main`, plus any migrations added by this PR.',
+              '',
+              `| Inherited branch data after PR migrations | |`,
+              '| --- | --- |',
+              `| Database size | **${DB_SIZE || '?'}** |`,
+              `| Users | ${n(DB_USERS)} |`,
+              `| KB articles | ${n(DB_ARTICLES)} |`,
+              `| Path access rules | ${n(DB_PATH_RULES)} |`,
+              '',
+              '| Step | Result |',
+              '| --- | --- |',
+              `| Database branch ready | ${icon(BRANCH_OUTCOME)} |`,
+              `| KB access matrix suite | ${icon(JS_OUTCOME)} |`,
+              '',
+              'On this Xata branch, the suite checks the app permission logic against the branch data this PR will actually use.',
+              '',
+              '### Effective access checked on this branch',
+              '',
+              ACCESS_REPORT || '_No access report was produced._',
+              '',
+              `Inspect it: [Xata console](https://console.xata.io) → branches → \`${DB_BRANCH}\`, or point an app at it: \`DATABASE_URL="$(scripts/xata-branch.sh url ${DB_BRANCH})" XATA_BRANCH=${DB_BRANCH} npm run dev\``,
+              '',
+              'The branch is deleted automatically when this PR is merged or closed. Main never saw any of this.',
+            ].join('\n');
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.rest.issues.listComments({ owner, repo, issue_number, per_page: 100 });
+            const existing = comments.data.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+  cleanup:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Delete the Xata branch
+        timeout-minutes: 5
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: scripts/xata-branch.sh delete "$HEAD_REF"

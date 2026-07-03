@@ -1,0 +1,64 @@
+# pgstream anonymization config for Xata's data anonymization feature.
+#
+# This is the piece that keeps real PII out of database branches. When you
+# clone a production database into the Xata project that backs this demo
+# (xata clone stream --source-url $POSTGRES_URL --config db/anonymization/transform.yaml),
+# every row is transformed in flight, so main and every copy-on-write branch
+# created from it only ever contain masked values.
+#
+# The demo's seed data is already fake, so running this against the seed is
+# safe but not required. The file is here to show the real-world setup:
+# production -> anonymized clone -> instant PR branches.
+#
+# Transformer reference: https://xata.io/docs/opensource/pgstream/docs/transformers
+
+modifiers:
+  transformations:
+    # strict on the tables listed below: if a migration adds a new column to
+    # users and nobody adds a transformer for it, the clone fails loudly
+    # instead of silently copying raw data.
+    validation_mode: table_level
+
+    table_transformers:
+      - schema: public
+        table: users
+        validation_mode: strict
+        column_transformers:
+          id: {}          # primary key, copied as-is
+          created_at: {}  # timestamps are not sensitive here
+          email:
+            name: neosync_email
+            parameters:
+              preserve_length: false
+              preserve_domain: false
+              email_type: fullname
+          full_name:
+            name: neosync_fullname
+            parameters:
+              preserve_length: false
+          phone:
+            name: phone_number
+            parameters:
+              prefix: "555-"
+              min_length: 8
+              max_length: 8
+          ssn:
+            name: template
+            parameters:
+              template: "***-**-{{ printf \"%04d\" (mod (toInt (default 0 .GetDynamicValue)) 10000) }}"
+          date_of_birth:
+            name: greenmask_date
+            parameters:
+              generator: deterministic
+              min_value: "1950-01-01"
+              max_value: "2004-12-31"
+
+      # audit_log stores emails denormalized, mask those too.
+      - schema: public
+        table: audit_log
+        validation_mode: relaxed
+        column_transformers:
+          user_email:
+            name: neosync_email
+            parameters:
+              email_type: fullname
